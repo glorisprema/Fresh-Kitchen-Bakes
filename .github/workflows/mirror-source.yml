@@ -1,0 +1,76 @@
+name: Mirror verified bakery source
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mirror-source.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bakery-source-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'glorisprema/Fresh-Kitchen-Bakes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Synchronize only validated source changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          state=.github/fkb-upstream-sha
+          initial=061d2002d18560d8d12e2ec8037935b626e60506
+          base="$initial"
+          if [[ -f "$state" ]]; then base="$(cat "$state")"; fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream checkpoint"; exit 1; }
+          # The primary repository is public. Never send credentials to fetch its data.
+          git -c http.https://github.com/.extraheader= fetch --no-tags https://github.com/DavidRajPaul/fresh-kitchen-bakes.git +refs/heads/main:refs/remotes/upstream/main
+          upstream="$(git rev-parse refs/remotes/upstream/main)"
+          git merge-base --is-ancestor "$base" "$upstream" || { echo "::error::Source history changed; review manually"; exit 1; }
+
+          # Keep repository-specific Actions workflows and the checkpoint local.
+          paths=(. ':(exclude).github/workflows/**' ':(exclude).github/fkb-upstream-sha')
+          # Never overwrite independent changes, even if they don't overlap the update.
+          if ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
+            echo "::error::Destination has independent changes; mirroring stopped without modifying them."
+            git diff --name-status "$base" HEAD -- "${paths[@]}"
+            exit 1
+          fi
+
+          if [[ "$base" == "$upstream" ]]; then
+            echo "Already synchronized with $upstream"
+            exit 0
+          fi
+
+          # Wait until the exact upstream revision has passed its Cloudflare deployment.
+          runs="$(curl --fail --silent --show-error --retry 2 --max-time 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/DavidRajPaul/fresh-kitchen-bakes/actions/runs?head_sha=$upstream&event=push&per_page=100")"
+          if ! jq -e --arg sha "$upstream" '.workflow_runs | any(.name == "Bakery production deployment" and .head_sha == $sha and .status == "completed" and .conclusion == "success")' <<< "$runs" >/dev/null; then
+            echo "::notice::Source deployment has not succeeded yet. A later scheduled run will retry."
+            exit 0
+          fi
+
+          patch="$(mktemp)"
+          trap 'rm -f "$patch"' EXIT
+          git diff --binary --full-index "$base" "$upstream" -- "${paths[@]}" > "$patch"
+          if [[ -s "$patch" ]]; then git apply --index "$patch"; fi
+          # Verify the staged tree matches the source before committing.
+          git diff --cached --quiet "$upstream" -- "${paths[@]}" || { echo "::error::Mirrored tree differs from primary"; exit 1; }
+          printf '%s\n' "$upstream" > "$state"
+          git add "$state"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Mirror verified bakery source $upstream"
+          # Fast-forward push only; concurrent edits cause a safe failure.
+          git push origin HEAD:refs/heads/main
+          echo "Mirrored source $upstream"
