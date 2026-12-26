@@ -27,6 +27,8 @@ jobs:
           fetch-depth: 0
       - name: Synchronize only validated source changes
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           state=.github/fkb-upstream-sha
@@ -54,7 +56,7 @@ jobs:
           fi
 
           # Wait until the exact upstream revision has passed its Cloudflare deployment.
-          runs="$(curl --fail --silent --show-error --retry 2 --max-time 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/DavidRajPaul/fresh-kitchen-bakes/actions/runs?head_sha=$upstream&event=push&per_page=100")"
+          runs="$(curl --fail --silent --show-error --retry 2 --max-time 30 -H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/DavidRajPaul/fresh-kitchen-bakes/actions/runs?head_sha=$upstream&event=push&per_page=100")"
           if ! jq -e --arg sha "$upstream" '.workflow_runs | any(.name == "Bakery production deployment" and .head_sha == $sha and .status == "completed" and .conclusion == "success")' <<< "$runs" >/dev/null; then
             echo "::notice::Source deployment has not succeeded yet. A later scheduled run will retry."
             exit 0
